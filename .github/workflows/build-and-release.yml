@@ -1,0 +1,116 @@
+# Builds the mod and publishes a GitHub Release, but only when a pushed commit
+# message contains the release keyword (RELEASE_KEYWORD below). Ordinary pushes
+# and pull requests do not build anything.
+
+name: build-and-release
+
+on:
+  push:
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_KEYWORD: '[release]'
+  TAG_PREFIX: 'v'
+
+jobs:
+  prepare:
+    name: check release keyword and read version
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.inspect.outputs.release }}
+      version: ${{ steps.inspect.outputs.version }}
+      tag: ${{ steps.inspect.outputs.tag }}
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - name: inspect commit messages and gradle.properties
+        id: inspect
+        env:
+          COMMIT_MESSAGES: ${{ join(github.event.commits.*.message, ' ') }} ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+
+          release=false
+          if printf '%s' "$COMMIT_MESSAGES" | grep -qiF -- "$RELEASE_KEYWORD"; then
+            echo "A pushed commit message contains '$RELEASE_KEYWORD'."
+            release=true
+          else
+            echo "No pushed commit message contains '$RELEASE_KEYWORD', skipping build."
+          fi
+
+          mod_version=$(sed -nE 's/^[[:space:]]*mod_version[[:space:]]*=[[:space:]]*//p' gradle.properties \
+            | tail -n 1 \
+            | tr -d '[:space:]')
+          if [ -z "$mod_version" ]; then
+            echo '::error::Cannot read mod_version from gradle.properties'
+            exit 1
+          fi
+          tag="${TAG_PREFIX}${mod_version}"
+
+          echo "mod_version=$mod_version tag=$tag"
+          {
+            echo "release=$release"
+            echo "version=$mod_version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build and publish release
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v6
+      - name: validate gradle wrapper
+        uses: gradle/actions/wrapper-validation@v6
+      - name: setup jdk
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+      - name: make gradle wrapper executable
+        run: chmod +x ./gradlew
+      - name: build
+        run: ./gradlew build
+      - name: capture build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: clientcommands-server-bypass-${{ needs.prepare.outputs.version }}
+          path: build/libs/
+      - name: create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # Every jar produced by the build goes into the release.
+          shopt -s nullglob
+          jars=(build/libs/*.jar)
+          if [ ${#jars[@]} -eq 0 ]; then
+            echo '::error::No jars found in build/libs'
+            exit 1
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::warning::Release $TAG already exists, not overwriting it. Bump mod_version to publish a new release."
+            exit 0
+          fi
+
+          echo "Creating release $TAG (mod_version $VERSION) with ${jars[*]}"
+          gh release create "$TAG" "${jars[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes \
+            --latest
